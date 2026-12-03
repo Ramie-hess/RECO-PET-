@@ -1,0 +1,759 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import sqlite3
+import csv
+from datetime import datetime
+import openpyxl as op
+import os
+
+try:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+except ImportError:
+    print("Faltan librerías. Abre la terminal y escribe:  pip install openpyxl reportlab")
+    raise
+
+# DATOS GENERALES Y COLORES
+
+NOMBRE_APP = "EcoBotella"
+DB_NAME = "ecobotella.db"
+META_BOTELLAS = 120
+
+VERDE_OSCURO = "#1B5E20"
+VERDE = "#2E7D32"
+VERDE_CLARO = "#E8F5E9"
+AZUL = "#1565C0"
+NARANJA = "#EF6C00"
+ROJO = "#C62828"
+MORADO = "#6A1B9A"
+TURQUESA = "#00897B"
+BLANCO = "#FFFFFF"
+
+ENCABEZADOS_REPORTE = ["Matrícula", "Nombre", "Grupo", "Total", "Pendientes", "Avance", "Estado"]
+
+
+# FUNCIONES PARA EXPORTAR 
+
+def crear_excel(ruta, datos, grupo):
+    """Crea un archivo de Excel con el reporte."""
+    libro = Workbook()
+    hoja = libro.active
+    hoja.title = "Reporte"
+
+    # Título y datos generales
+    hoja["A1"] = f"{NOMBRE_APP} - Reporte de botellas PET"
+    hoja["A1"].font = Font(size=14, bold=True, color="1B5E20")
+    fecha = datetime.now().strftime("%d/%m/%Y %H:%M")
+    hoja["A2"] = f"Grupo: {grupo}   |   Meta: {META_BOTELLAS} botellas por alumno   |   Generado: {fecha}"
+
+    # Fila de encabezados (con fondo verde y letras blancas)
+    hoja.append(ENCABEZADOS_REPORTE)
+    fila_encabezado = hoja.max_row
+    for celda in hoja[fila_encabezado]:
+        celda.font = Font(bold=True, color="FFFFFF")
+        celda.fill = PatternFill("solid", fgColor="2E7D32")
+        celda.alignment = Alignment(horizontal="center")
+
+    # Datos de los alumnos
+    total_botellas = 0
+    for fila in datos:
+        hoja.append(fila)
+        total_botellas += fila[3]
+        # Pintamos el estado: verde si cumplió, naranja si le falta
+        celda_estado = hoja.cell(row=hoja.max_row, column=7)
+        if fila[6] == "Cumplido":
+            celda_estado.fill = PatternFill("solid", fgColor="C8E6C9")
+        else:
+            celda_estado.fill = PatternFill("solid", fgColor="FFE0B2")
+
+    # Fila final con el total
+    hoja.append(["", "TOTAL DE BOTELLAS", "", total_botellas, "", "", ""])
+    for celda in hoja[hoja.max_row]:
+        celda.font = Font(bold=True)
+
+    # Ancho de las columnas
+    anchos = [14, 32, 12, 10, 12, 10, 12]
+    letras = ["A", "B", "C", "D", "E", "F", "G"]
+    for letra, ancho in zip(letras, anchos):
+        hoja.column_dimensions[letra].width = ancho
+
+    libro.save(ruta)
+
+def crear_pdf(ruta, datos, grupo):
+    """Crea un archivo PDF con el reporte."""
+    documento = SimpleDocTemplate(ruta, pagesize=landscape(letter))
+    estilos = getSampleStyleSheet()
+    fecha = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    elementos = []
+    elementos.append(Paragraph(f"{NOMBRE_APP} - Reporte de botellas PET", estilos["Title"]))
+    elementos.append(Paragraph(
+        f"Grupo: {grupo} &nbsp;&nbsp;|&nbsp;&nbsp; Meta: {META_BOTELLAS} botellas por alumno "
+        f"&nbsp;&nbsp;|&nbsp;&nbsp; Generado: {fecha}", estilos["Normal"]))
+    elementos.append(Spacer(1, 12))
+
+    # La tabla: primero los encabezados y luego los datos
+    contenido = [ENCABEZADOS_REPORTE] + datos
+    total_botellas = sum(fila[3] for fila in datos)
+    contenido.append(["", "TOTAL DE BOTELLAS", "", total_botellas, "", "", ""])
+
+    tabla = Table(contenido, colWidths=[80, 200, 70, 60, 80, 70, 80], repeatRows=1)
+    tabla.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(VERDE)),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor(VERDE_CLARO)]),
+    ]))
+    elementos.append(tabla)
+
+    documento.build(elementos)
+
+
+# PROGRAMA PRINCIPAL
+
+class EcoBotellaApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"{NOMBRE_APP} - Control de botellas PET")
+        self.root.geometry("1150x700")
+        self.root.minsize(1000, 620)
+        self.root.configure(bg=VERDE_CLARO)
+
+        # matrícula del alumno
+        self.matricula_actual = ""
+
+        self.crear_bd()
+        self.configurar_estilos()
+        self.crear_encabezado()
+        self.crear_resumen()
+        self.crear_barra_estado()     
+        self.crear_pestanas()
+        self.refrescar_todo()
+
+    
+    # BASE DE DATOS
+    
+    def conectar(self):
+        return sqlite3.connect(DB_NAME)
+
+    def crear_bd(self):
+        conn = self.conectar()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS alumnos (
+                matricula TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL,
+                grupo TEXT NOT NULL
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS entregas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                matricula TEXT NOT NULL,
+                botellas INTEGER NOT NULL,
+                fecha TEXT NOT NULL,
+                FOREIGN KEY (matricula) REFERENCES alumnos(matricula)
+            )
+        """)
+
+        conn.commit()
+        conn.close()
+
+    def consultar_resumen(self, grupo=None):
+        """Regresa (matricula, nombre, grupo, total) de cada alumno.
+        Si se da un grupo, solo regresa los de ese grupo."""
+        conn = self.conectar()
+        cursor = conn.cursor()
+
+        if grupo:
+            cursor.execute("""
+                SELECT a.matricula, a.nombre, a.grupo,
+                       COALESCE(SUM(e.botellas), 0) as total
+                FROM alumnos a
+                LEFT JOIN entregas e ON a.matricula = e.matricula
+                WHERE a.grupo = ?
+                GROUP BY a.matricula, a.nombre, a.grupo
+                ORDER BY a.nombre
+            """, (grupo,))
+        else:
+            cursor.execute("""
+                SELECT a.matricula, a.nombre, a.grupo,
+                       COALESCE(SUM(e.botellas), 0) as total
+                FROM alumnos a
+                LEFT JOIN entregas e ON a.matricula = e.matricula
+                GROUP BY a.matricula, a.nombre, a.grupo
+                ORDER BY a.grupo, a.nombre
+            """)
+
+        resultados = cursor.fetchall()
+        conn.close()
+        return resultados
+
+    def obtener_total_botellas(self, matricula):
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COALESCE(SUM(botellas), 0) FROM entregas WHERE matricula = ?", (matricula,))
+        total = cursor.fetchone()[0]
+        conn.close()
+        return total
+
+    def obtener_datos_reporte(self):
+        """Arma las filas del reporte según el grupo elegido (o 'Todos')."""
+        grupo = self.combo_grupo.get()
+        if grupo == "Todos" or grupo == "":
+            filas = self.consultar_resumen()
+        else:
+            filas = self.consultar_resumen(grupo)
+
+        datos = []
+        for matricula, nombre, grupo_alumno, total in filas:
+            pendientes = max(META_BOTELLAS - total, 0)
+            avance = min((total / META_BOTELLAS) * 100, 100)
+            estado = "Cumplido" if total >= META_BOTELLAS else "Pendiente"
+            datos.append([matricula, nombre, grupo_alumno, total, pendientes, f"{avance:.1f}%", estado])
+        return datos
+
+    
+    # ESTILO Y ELEMENTOS REUTILIZABLES
+    
+    def configurar_estilos(self):
+        estilo = ttk.Style()
+        estilo.theme_use("clam")
+        estilo.configure("Treeview", rowheight=26, font=("Arial", 10))
+        estilo.configure("Treeview.Heading", font=("Arial", 10, "bold"),
+                         background=VERDE, foreground="white")
+        estilo.map("Treeview.Heading", background=[("active", VERDE_OSCURO)])
+        estilo.configure("TNotebook.Tab", font=("Arial", 11, "bold"), padding=(20, 8))
+        estilo.configure("Verde.Horizontal.TProgressbar",
+                         troughcolor="#CFD8DC", background=VERDE, thickness=18)
+
+    def crear_boton(self, padre, texto, color, comando, ancho=18):
+        return tk.Button(
+            padre, text=texto, width=ancho, bg=color, fg="white",
+            font=("Arial", 10, "bold"), cursor="hand2", relief="flat",
+            command=comando
+        )
+
+    def crear_tabla(self, padre, columnas, anchos):
+        """Crea una tabla (Treeview) con barra de desplazamiento."""
+        marco = tk.Frame(padre, bg=BLANCO)
+        marco.pack(fill="both", expand=True)
+
+        tabla = ttk.Treeview(marco, columns=columnas, show="headings")
+        scroll = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
+        tabla.configure(yscrollcommand=scroll.set)
+
+        for col, ancho in zip(columnas, anchos):
+            tabla.heading(col, text=col)
+            tabla.column(col, width=ancho, anchor="center")
+
+        tabla.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        return tabla
+
+    ruta_logo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_reco_pet.png")
+            try:
+                self.logo_img = tk.PhotoImage(file=ruta_logo)
+                tk.Label(encabezado, image=self.logo_img, bg=VERDE).place(relx=0.98, rely=0.5, anchor="e")
+            except tk.TclError:
+                messagebox.showwarning(
+                    "Logo no encontrado",
+                    "No se pudo cargar logo_reco_pet.png. Coloca la imagen en la misma carpeta del programa."
+                )
+   
+
+   
+    # PARTE DE ARRIBA: LOGO, TÍTULO Y RESUMEN
+   
+    def crear_encabezado(self):
+        encabezado = tk.Frame(self.root, bg=VERDE_OSCURO)
+        encabezado.pack(fill="x")
+
+        logo = tk.Canvas(encabezado, width=70, height=70, bg=VERDE_OSCURO, highlightthickness=0)
+        logo.pack(side="left", padx=(20, 10), pady=8)
+        self.dibujar_logo(logo)
+
+        textos = tk.Frame(encabezado, bg=VERDE_OSCURO)
+        textos.pack(side="left")
+        tk.Label(textos, text=NOMBRE_APP, font=("Arial", 24, "bold"),
+                 bg=VERDE_OSCURO, fg="white").pack(anchor="w")
+        tk.Label(textos, text="Control escolar de recolección de botellas PET",
+                 font=("Arial", 11), bg=VERDE_OSCURO, fg="#C8E6C9").pack(anchor="w")
+
+        tk.Label(encabezado, text=f"Meta por alumno\n{META_BOTELLAS} botellas",
+                 font=("Arial", 12, "bold"), bg=VERDE_OSCURO, fg="white").pack(side="right", padx=25)
+
+    def crear_resumen(self):
+        """Tres tarjetas con los números generales de la escuela."""
+        fila = tk.Frame(self.root, bg=VERDE_CLARO)
+        fila.pack(fill="x", padx=10, pady=(10, 0))
+
+        self.lbl_total_alumnos = self.crear_tarjeta(fila, "Alumnos registrados", AZUL)
+        self.lbl_total_botellas = self.crear_tarjeta(fila, "Botellas recolectadas", VERDE)
+        self.lbl_cumplieron = self.crear_tarjeta(fila, "Alumnos que cumplieron la meta", NARANJA)
+
+    def crear_tarjeta(self, padre, titulo, color):
+        tarjeta = tk.Frame(padre, bg=BLANCO, bd=1, relief="solid")
+        tarjeta.pack(side="left", fill="x", expand=True, padx=5)
+        tk.Label(tarjeta, text=titulo, font=("Arial", 10), bg=BLANCO, fg="#555555").pack(pady=(6, 0))
+        valor = tk.Label(tarjeta, text="0", font=("Arial", 20, "bold"), bg=BLANCO, fg=color)
+        valor.pack(pady=(0, 6))
+        return valor  # regresamos el Label para poder cambiar su número después
+
+    def actualizar_resumen(self):
+        filas = self.consultar_resumen()
+        total_botellas = 0
+        cumplieron = 0
+        for fila in filas:
+            total_botellas += fila[3]
+            if fila[3] >= META_BOTELLAS:
+                cumplieron += 1
+
+        self.lbl_total_alumnos.config(text=str(len(filas)))
+        self.lbl_total_botellas.config(text=str(total_botellas))
+        self.lbl_cumplieron.config(text=str(cumplieron))
+
+    def crear_barra_estado(self):
+        """Barra de abajo donde se muestran mensajes rápidos."""
+        self.lbl_estado = tk.Label(self.root, text="Listo.", anchor="w", font=("Arial", 10),
+                                   bg=VERDE, fg="white", padx=10, pady=4)
+        self.lbl_estado.pack(side="bottom", fill="x")
+
+    def mostrar_estado(self, texto):
+        self.lbl_estado.config(text=texto)
+
+    
+    # PESTAÑAS
+    
+    def crear_pestanas(self):
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
+
+        self.tab_alumnos = tk.Frame(self.notebook, bg=BLANCO)
+        self.tab_entregas = tk.Frame(self.notebook, bg=BLANCO)
+        self.tab_reportes = tk.Frame(self.notebook, bg=BLANCO)
+
+        self.notebook.add(self.tab_alumnos, text="Alumnos")
+        self.notebook.add(self.tab_entregas, text="Entregas")
+        self.notebook.add(self.tab_reportes, text="Reportes")
+
+        self.crear_pestana_alumnos()
+        self.crear_pestana_entregas()
+        self.crear_pestana_reportes()
+
+    # Pestaña 1: ALUMNOS 
+    def crear_pestana_alumnos(self):
+        # Izquierda: formulario
+        form = tk.LabelFrame(self.tab_alumnos, text=" Registrar alumno ", bg=BLANCO,
+                             font=("Arial", 12, "bold"), fg=AZUL, padx=15, pady=10)
+        form.pack(side="left", fill="y", padx=10, pady=10)
+
+        tk.Label(form, text="Matrícula:", bg=BLANCO, font=("Arial", 10, "bold")).grid(row=0, column=0, sticky="w", pady=8)
+        self.entry_matricula = tk.Entry(form, width=28, font=("Arial", 10))
+        self.entry_matricula.grid(row=0, column=1, pady=8)
+
+        tk.Label(form, text="Nombre:", bg=BLANCO, font=("Arial", 10, "bold")).grid(row=1, column=0, sticky="w", pady=8)
+        self.entry_nombre = tk.Entry(form, width=28, font=("Arial", 10))
+        self.entry_nombre.grid(row=1, column=1, pady=8)
+
+        tk.Label(form, text="Grupo:", bg=BLANCO, font=("Arial", 10, "bold")).grid(row=2, column=0, sticky="w", pady=8)
+        # Combobox editable: se puede elegir un grupo que ya existe o escribir uno nuevo
+        self.entry_grupo = ttk.Combobox(form, width=26, font=("Arial", 10))
+        self.entry_grupo.grid(row=2, column=1, pady=8)
+
+        self.crear_boton(form, "Registrar alumno", VERDE, self.registrar_alumno).grid(
+            row=3, column=0, columnspan=2, pady=(15, 5))
+        self.crear_boton(form, "Limpiar campos", "#757575", self.limpiar_formulario_alumno).grid(
+            row=4, column=0, columnspan=2, pady=5)
+
+        # Con Enter pasamos al siguiente campo 
+        self.entry_matricula.bind("<Return>", lambda e: self.entry_nombre.focus())
+        self.entry_nombre.bind("<Return>", lambda e: self.entry_grupo.focus())
+        self.entry_grupo.bind("<Return>", lambda e: self.registrar_alumno())
+
+        # Derecha: lista de alumnos
+        derecha = tk.Frame(self.tab_alumnos, bg=BLANCO)
+        derecha.pack(side="right", fill="both", expand=True, padx=(0, 10), pady=10)
+
+        tk.Label(derecha, text="Lista de alumnos", font=("Arial", 14, "bold"),
+                 bg=BLANCO, fg=AZUL).pack(anchor="w")
+        tk.Label(derecha, text="Tip: haz doble clic en un alumno para registrarle una entrega.",
+                 font=("Arial", 9, "italic"), bg=BLANCO, fg="#666666").pack(anchor="w", pady=(0, 5))
+
+        self.tabla_alumnos = self.crear_tabla(
+            derecha, ("Matrícula", "Nombre", "Grupo", "Botellas"), (110, 280, 100, 90))
+        self.tabla_alumnos.bind("<Double-1>", self.ir_a_entrega)
+
+        self.crear_boton(derecha, "Eliminar alumno seleccionado", ROJO,
+                         self.eliminar_alumno, ancho=28).pack(anchor="w", pady=(8, 0))
+
+    # Pestaña 2: ENTREGAS 
+    def crear_pestana_entregas(self):
+        form = tk.LabelFrame(self.tab_entregas, text=" Registrar entrega ", bg=BLANCO,
+                             font=("Arial", 12, "bold"), fg=AZUL, padx=15, pady=10)
+        form.pack(side="left", fill="y", padx=10, pady=10)
+
+        tk.Label(form, text="Matrícula:", bg=BLANCO, font=("Arial", 10, "bold")).grid(row=0, column=0, sticky="w", pady=8)
+        self.entry_buscar = tk.Entry(form, width=16, font=("Arial", 10))
+        self.entry_buscar.grid(row=0, column=1, pady=8)
+        self.crear_boton(form, "Buscar", AZUL, self.buscar_alumno, ancho=10).grid(row=0, column=2, padx=5)
+
+        self.lbl_info_alumno = tk.Label(form, text="Alumno: ---", bg=VERDE_CLARO, fg="#333333",
+                                        font=("Arial", 10), justify="left", anchor="w",
+                                        width=38, height=4, padx=8)
+        self.lbl_info_alumno.grid(row=1, column=0, columnspan=3, pady=8)
+
+        self.barra_avance = ttk.Progressbar(form, length=330, maximum=100,
+                                            style="Verde.Horizontal.TProgressbar")
+        self.barra_avance.grid(row=2, column=0, columnspan=3, pady=(5, 2))
+
+        self.lbl_avance = tk.Label(form, text=f"Entregadas: 0 | Pendientes: {META_BOTELLAS} | Avance: 0%",
+                                   bg=BLANCO, font=("Arial", 10, "bold"), fg=VERDE)
+        self.lbl_avance.grid(row=3, column=0, columnspan=3, pady=5)
+
+        tk.Label(form, text="Botellas entregadas:", bg=BLANCO, font=("Arial", 10, "bold")).grid(row=4, column=0, sticky="w", pady=8)
+        self.entry_botellas = tk.Entry(form, width=16, font=("Arial", 10))
+        self.entry_botellas.grid(row=4, column=1, pady=8)
+
+        self.crear_boton(form, "Registrar entrega", NARANJA, self.registrar_entrega, ancho=22).grid(
+            row=5, column=0, columnspan=3, pady=15)
+
+        # Enter busca la matrícula; Enter en botellas registra la entrega
+        self.entry_buscar.bind("<Return>", lambda e: self.buscar_alumno())
+        self.entry_botellas.bind("<Return>", lambda e: self.registrar_entrega())
+
+        # Derecha: historial
+        derecha = tk.Frame(self.tab_entregas, bg=BLANCO)
+        derecha.pack(side="right", fill="both", expand=True, padx=(0, 10), pady=10)
+
+        tk.Label(derecha, text="Historial de entregas", font=("Arial", 14, "bold"),
+                 bg=BLANCO, fg=AZUL).pack(anchor="w", pady=(0, 5))
+
+        self.tabla_entregas = self.crear_tabla(
+            derecha, ("ID", "Matrícula", "Nombre", "Grupo", "Botellas", "Fecha"),
+            (50, 100, 220, 80, 80, 150))
+
+        self.crear_boton(derecha, "Eliminar entrega seleccionada", ROJO,
+                         self.eliminar_entrega, ancho=28).pack(anchor="w", pady=(8, 0))
+
+    # ---------- Pestaña 3: REPORTES ----------
+    def crear_pestana_reportes(self):
+        barra = tk.Frame(self.tab_reportes, bg=BLANCO)
+        barra.pack(fill="x", padx=10, pady=10)
+
+        tk.Label(barra, text="Grupo:", bg=BLANCO, font=("Arial", 11, "bold")).pack(side="left")
+        self.combo_grupo = ttk.Combobox(barra, state="readonly", width=15, font=("Arial", 10))
+        self.combo_grupo.pack(side="left", padx=8)
+        self.combo_grupo.bind("<<ComboboxSelected>>", lambda e: self.cargar_tabla_reporte())
+
+        self.crear_boton(barra, "Generar", MORADO, self.cargar_tabla_reporte, ancho=10).pack(side="left", padx=5)
+        self.crear_boton(barra, "Exportar a Excel", VERDE, self.exportar_excel, ancho=16).pack(side="left", padx=5)
+        self.crear_boton(barra, "Exportar a PDF", ROJO, self.exportar_pdf, ancho=16).pack(side="left", padx=5)
+        self.crear_boton(barra, "Exportar a CSV", TURQUESA, self.exportar_csv, ancho=16).pack(side="left", padx=5)
+
+        marco = tk.Frame(self.tab_reportes, bg=BLANCO)
+        marco.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        self.tabla_reporte = self.crear_tabla(
+            marco, tuple(ENCABEZADOS_REPORTE), (110, 280, 90, 80, 100, 90, 100))
+        # Colores para saber de un vistazo quién ya cumplió
+        self.tabla_reporte.tag_configure("cumplido", background="#C8E6C9")
+        self.tabla_reporte.tag_configure("pendiente", background="#FFF3E0")
+
+    
+    # ACTUALIZAR TODO
+    
+    def refrescar_todo(self):
+        self.cargar_grupos()
+        self.cargar_tabla_alumnos()
+        self.cargar_tabla_entregas()
+        self.cargar_tabla_reporte()
+        self.actualizar_resumen()
+
+    def cargar_grupos(self):
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("SELECT DISTINCT grupo FROM alumnos ORDER BY grupo")
+        grupos = [fila[0] for fila in cursor.fetchall()]
+        conn.close()
+
+        self.entry_grupo["values"] = grupos
+        self.combo_grupo["values"] = ["Todos"] + grupos
+        # Si el grupo elegido ya no existe (o no hay uno elegido), volvemos a "Todos"
+        if self.combo_grupo.get() not in self.combo_grupo["values"]:
+            self.combo_grupo.set("Todos")
+
+    
+    # FUNCIONES DE ALUMNOS
+   
+    def limpiar_formulario_alumno(self):
+        self.entry_matricula.delete(0, tk.END)
+        self.entry_nombre.delete(0, tk.END)
+        self.entry_grupo.set("")
+        self.entry_matricula.focus()
+
+    def registrar_alumno(self):
+        matricula = self.entry_matricula.get().strip()
+        nombre = self.entry_nombre.get().strip().title()   
+        grupo = self.entry_grupo.get().strip().upper()    
+        if not matricula or not nombre or not grupo:
+            messagebox.showwarning("Campos vacíos", "Completa matrícula, nombre y grupo.")
+            return
+
+        conn = self.conectar()
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute("INSERT INTO alumnos (matricula, nombre, grupo) VALUES (?, ?, ?)",
+                           (matricula, nombre, grupo))
+            conn.commit()
+            self.mostrar_estado(f"Alumno registrado: {nombre} ({grupo})")
+            self.limpiar_formulario_alumno()
+            self.refrescar_todo()
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Error", "La matrícula ya existe.")
+        finally:
+            conn.close()
+
+    def cargar_tabla_alumnos(self):
+        for item in self.tabla_alumnos.get_children():
+            self.tabla_alumnos.delete(item)
+
+        for matricula, nombre, grupo, total in self.consultar_resumen():
+            # iid=matricula: así después sabemos cuál matrícula se seleccionó
+            self.tabla_alumnos.insert("", tk.END, iid=matricula, values=(matricula, nombre, grupo, total))
+
+    def eliminar_alumno(self):
+        seleccionado = self.tabla_alumnos.selection()
+        if not seleccionado:
+            messagebox.showwarning("Selecciona", "Selecciona un alumno de la lista.")
+            return
+
+        matricula = seleccionado[0]
+        respuesta = messagebox.askyesno(
+            "Confirmar", "¿Eliminar al alumno y TODAS sus entregas?\nEsta acción no se puede deshacer.")
+        if not respuesta:
+            return
+
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM entregas WHERE matricula = ?", (matricula,))
+        cursor.execute("DELETE FROM alumnos WHERE matricula = ?", (matricula,))
+        conn.commit()
+        conn.close()
+
+        if self.matricula_actual == matricula:
+            self.limpiar_busqueda()
+
+        self.mostrar_estado("Alumno eliminado.")
+        self.refrescar_todo()
+
+    def ir_a_entrega(self, evento):
+        """Doble clic en un alumno: lo manda a la pestaña de entregas."""
+        seleccionado = self.tabla_alumnos.selection()
+        if not seleccionado:
+            return
+        self.entry_buscar.delete(0, tk.END)
+        self.entry_buscar.insert(0, seleccionado[0])
+        self.notebook.select(self.tab_entregas)
+        self.buscar_alumno()
+
+    # -----------------------------
+    # FUNCIONES DE ENTREGAS
+    # -----------------------------
+    def mostrar_avance(self, total):
+        pendientes = max(META_BOTELLAS - total, 0)
+        avance = min((total / META_BOTELLAS) * 100, 100)
+        self.lbl_avance.config(
+            text=f"Entregadas: {total} | Pendientes: {pendientes} | Avance: {avance:.1f}%")
+        self.barra_avance["value"] = avance
+
+    def limpiar_busqueda(self):
+        self.matricula_actual = ""
+        self.lbl_info_alumno.config(text="Alumno: ---")
+        self.mostrar_avance(0)
+
+    def buscar_alumno(self):
+        matricula = self.entry_buscar.get().strip()
+
+        if not matricula:
+            messagebox.showwarning("Campo vacío", "Ingresa una matrícula para buscar.")
+            return
+
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("SELECT matricula, nombre, grupo FROM alumnos WHERE matricula = ?", (matricula,))
+        alumno = cursor.fetchone()
+        conn.close()
+
+        if alumno is None:
+            self.limpiar_busqueda()
+            self.lbl_info_alumno.config(text="Alumno: no encontrado")
+            messagebox.showinfo("Resultado", "No se encontró la matrícula.")
+            return
+
+        self.matricula_actual = alumno[0]
+        self.lbl_info_alumno.config(
+            text=f"Alumno: {alumno[1]}\nGrupo: {alumno[2]}\nMatrícula: {alumno[0]}")
+        self.mostrar_avance(self.obtener_total_botellas(alumno[0]))
+        self.entry_botellas.focus()   # el cursor pasa directo a "botellas"
+
+    def registrar_entrega(self):
+        botellas = self.entry_botellas.get().strip()
+
+        if not self.matricula_actual:
+            messagebox.showwarning("Sin alumno", "Primero busca una matrícula.")
+            return
+
+        if not botellas.isdigit():
+            messagebox.showerror("Error", "El número de botellas debe ser un número entero positivo.")
+            return
+
+        botellas = int(botellas)
+        if botellas <= 0:
+            messagebox.showerror("Error", "El número de botellas debe ser mayor a 0.")
+            return
+
+        fecha = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO entregas (matricula, botellas, fecha) VALUES (?, ?, ?)",
+                       (self.matricula_actual, botellas, fecha))
+        conn.commit()
+        conn.close()
+
+        self.mostrar_estado(f"Entrega registrada: {botellas} botellas.")
+        self.entry_botellas.delete(0, tk.END)
+        self.mostrar_avance(self.obtener_total_botellas(self.matricula_actual))
+        self.refrescar_todo()
+
+        # Dejamos listo el campo de matrícula para el siguiente alumno
+        self.entry_buscar.focus()
+        self.entry_buscar.select_range(0, tk.END)
+
+    def cargar_tabla_entregas(self):
+        for item in self.tabla_entregas.get_children():
+            self.tabla_entregas.delete(item)
+
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT e.id, a.matricula, a.nombre, a.grupo, e.botellas, e.fecha
+            FROM entregas e
+            INNER JOIN alumnos a ON e.matricula = a.matricula
+            ORDER BY e.id DESC
+        """)
+
+        for fila in cursor.fetchall():
+            self.tabla_entregas.insert("", tk.END, iid=str(fila[0]), values=fila)
+
+        conn.close()
+
+    def eliminar_entrega(self):
+        seleccionado = self.tabla_entregas.selection()
+        if not seleccionado:
+            messagebox.showwarning("Selecciona", "Selecciona una entrega para eliminar.")
+            return
+
+        entrega_id = seleccionado[0]
+
+        respuesta = messagebox.askyesno("Confirmar", "¿Deseas eliminar la entrega seleccionada?")
+        if not respuesta:
+            return
+
+        conn = self.conectar()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM entregas WHERE id = ?", (entrega_id,))
+        conn.commit()
+        conn.close()
+
+        self.mostrar_estado("Entrega eliminada.")
+        self.refrescar_todo()
+        if self.matricula_actual:
+            self.mostrar_avance(self.obtener_total_botellas(self.matricula_actual))
+
+    
+    # REPORTES Y EXPORTACIÓN
+    
+    def cargar_tabla_reporte(self):
+        for item in self.tabla_reporte.get_children():
+            self.tabla_reporte.delete(item)
+
+        for fila in self.obtener_datos_reporte():
+            etiqueta = "cumplido" if fila[6] == "Cumplido" else "pendiente"
+            self.tabla_reporte.insert("", tk.END, values=fila, tags=(etiqueta,))
+
+    def pedir_ruta(self, extension, descripcion):
+        """Abre la ventana de 'Guardar como' y regresa la ruta elegida."""
+        grupo = self.combo_grupo.get() or "Todos"
+        nombre_sugerido = f"reporte_{grupo.replace(' ', '_')}{extension}"
+        return filedialog.asksaveasfilename(
+            defaultextension=extension,
+            filetypes=[(descripcion, f"*{extension}")],
+            initialfile=nombre_sugerido
+        )
+
+    def exportar_excel(self):
+        datos = self.obtener_datos_reporte()
+        if not datos:
+            messagebox.showwarning("Sin datos", "No hay alumnos para exportar.")
+            return
+
+        ruta = self.pedir_ruta(".xlsx", "Archivo de Excel")
+        if not ruta:
+            return
+
+        try:
+            crear_excel(ruta, datos, self.combo_grupo.get())
+            messagebox.showinfo("Exportación", "Reporte exportado correctamente a Excel.")
+        except PermissionError:
+            messagebox.showerror("Error", "No se pudo guardar. ¿Tienes el archivo abierto en Excel?")
+
+    def exportar_pdf(self):
+        datos = self.obtener_datos_reporte()
+        if not datos:
+            messagebox.showwarning("Sin datos", "No hay alumnos para exportar.")
+            return
+
+        ruta = self.pedir_ruta(".pdf", "Archivo PDF")
+        if not ruta:
+            return
+
+        try:
+            crear_pdf(ruta, datos, self.combo_grupo.get())
+            messagebox.showinfo("Exportación", "Reporte exportado correctamente a PDF.")
+        except PermissionError:
+            messagebox.showerror("Error", "No se pudo guardar. ¿Tienes el archivo abierto?")
+
+    def exportar_csv(self):
+        datos = self.obtener_datos_reporte()
+        if not datos:
+            messagebox.showwarning("Sin datos", "No hay alumnos para exportar.")
+            return
+
+        ruta = self.pedir_ruta(".csv", "Archivo CSV")
+        if not ruta:
+            return
+
+        with open(ruta, mode="w", newline="", encoding="utf-8-sig") as archivo:
+            escritor = csv.writer(archivo)
+            escritor.writerow(ENCABEZADOS_REPORTE)
+            escritor.writerows(datos)
+
+        messagebox.showinfo("Exportación", "Reporte exportado correctamente a CSV.")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = EcoBotellaApp(root)
+    root.mainloop()
+
